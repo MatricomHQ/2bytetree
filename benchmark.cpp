@@ -28,7 +28,7 @@
 // --- Common Code ---
 using ArenaOffset = uint32_t;
 constexpr uint32_t FTU_MAGIC_NUMBER = 0xDEADBEEF;
-enum ChildType : uint8_t { CT_UNUSED = 0, CT_INTERNAL = 1, CT_JUMP = 2, CT_LEAF = 3 };
+enum ChildType : uint8_t { CT_UNUSED = 0, CT_INTERNAL = 1, CT_JUMP = 2, CT_LEAF = 3, CT_REDIRECT = 4 };
 enum NodeTypeBit : uint8_t { NTB_INTERNAL = 0, NTB_OFFSET = 1 };
 constexpr uint8_t FTU_NODE_CAPACITY = 127;
 constexpr uint8_t MAX_BIT_INDEX = 127;
@@ -154,35 +154,35 @@ inline int find_first_differing_bit(std::string_view k1, std::string_view k2) {
 }
 
 
-// --- Implementation 2: Structure of Arrays (SOA) ---
-namespace soa {
+constexpr uint16_t FTU_NODE_CAPACITY_AOS = 65535;
+
+// --- Implementation 2: Array of Structures (AOS) ---
+namespace aos {
+
+struct CritRadixNode {
+    uint16_t left;
+    uint16_t right;
+};
+
 struct FTU {
     uint32_t magic;
-    uint8_t nodes_used;
-    ChildType root_node_type;
-    uint8_t padding[2];
-    uint16_t node_data[FTU_NODE_CAPACITY];
+    uint32_t nodes_used;
+    uint16_t root_node_idx;
+
+    ChildType node_type[FTU_NODE_CAPACITY_AOS];
+    uint16_t crit_bit[FTU_NODE_CAPACITY_AOS];
+    CritRadixNode children[FTU_NODE_CAPACITY_AOS];
+    ArenaOffset leaf_offsets[FTU_NODE_CAPACITY_AOS];
 };
-inline uint8_t get_test_bit_index(const FTU* ftu, uint8_t node_idx) { return static_cast<uint8_t>((ftu->node_data[node_idx] >> 9) & 0x7F); }
-inline uint8_t get_child_base_idx(const FTU* ftu, uint8_t node_idx) { return static_cast<uint8_t>((ftu->node_data[node_idx] >> 2) & 0x7F); }
-inline NodeTypeBit get_left_type_bit(const FTU* ftu, uint8_t node_idx) { return static_cast<NodeTypeBit>((ftu->node_data[node_idx] >> 1) & 0x01); }
-inline NodeTypeBit get_right_type_bit(const FTU* ftu, uint8_t node_idx) { return static_cast<NodeTypeBit>(ftu->node_data[node_idx] & 0x01); }
-inline void set_instruction_test(FTU* ftu, uint8_t node_idx, uint8_t bit_index, uint8_t child_base_idx, NodeTypeBit left_type, NodeTypeBit right_type) {
-    if (bit_index > MAX_BIT_INDEX || child_base_idx >= FTU_NODE_CAPACITY) throw std::out_of_range("Node instruction out of range");
-    ftu->node_data[node_idx] = (static_cast<uint16_t>(bit_index) << 9) | (static_cast<uint16_t>(child_base_idx) << 2) | (static_cast<uint16_t>(left_type) << 1) | static_cast<uint16_t>(right_type);
-}
-inline ArenaOffset get_offset_from_nodes(const FTU* ftu, uint8_t index) { return (static_cast<uint32_t>(ftu->node_data[index]) << 16) | ftu->node_data[index + 1]; }
-inline void set_offset_in_nodes(FTU* ftu, uint8_t index, ArenaOffset offset) {
-    ftu->node_data[index] = static_cast<uint16_t>(offset >> 16);
-    ftu->node_data[index + 1] = static_cast<uint16_t>(offset & 0xFFFF);
-}
+
 class FractalTree {
     MmapArena arena; ArenaOffset root_ftu_offset;
     ArenaOffset allocate_new_ftu() {
         ArenaOffset ftu_offset = arena.allocate(sizeof(FTU)); if (ftu_offset == 0) throw std::runtime_error("Arena out of memory for new FTU");
         FTU* ftu = arena.get<FTU>(ftu_offset);
-        ftu->magic = FTU_MAGIC_NUMBER; ftu->nodes_used = 0; ftu->root_node_type = CT_UNUSED;
-        memset(ftu->node_data, 0, sizeof(uint16_t) * FTU_NODE_CAPACITY); return ftu_offset;
+        ftu->magic = FTU_MAGIC_NUMBER; ftu->nodes_used = 1; ftu->root_node_idx = 0;
+        memset(ftu->node_type, 0, sizeof(ftu->node_type));
+        return ftu_offset;
     }
     ArenaOffset allocate_data_payload(std::string_view key, std::string_view value) {
         size_t total_size = sizeof(DataPayload) + key.length() + value.length();
@@ -196,128 +196,142 @@ class FractalTree {
 public:
     FractalTree(const std::string& filename, size_t arena_size_mb) : arena(filename, arena_size_mb) { root_ftu_offset = allocate_new_ftu(); }
     void advise_memory_usage(int advice) { arena.advise(advice); }
-    std::string get_name() const { return "FractalTree (SOA)"; }
+    std::string get_name() const { return "CritRadixTree (AOS)"; }
+
     std::string find(std::string_view key) const {
-        const FTU* ftu = arena.get<FTU>(root_ftu_offset);
-        if (ftu->root_node_type == CT_UNUSED) return "";
-        ChildType current_type = ftu->root_node_type; uint8_t node_idx = 0;
+        const FTU* ftu = arena.get<const FTU>(root_ftu_offset);
+        uint32_t current_node_idx = ftu->root_node_idx;
+
         while (true) {
-            switch (current_type) {
-                case CT_INTERNAL: {
-                    int bit = get_bit_at(key, get_test_bit_index(ftu, node_idx));
-                    uint8_t child_base_idx = get_child_base_idx(ftu, node_idx);
-                    NodeTypeBit left_type = get_left_type_bit(ftu, node_idx);
-                    NodeTypeBit right_type = get_right_type_bit(ftu, node_idx);
-                    NodeTypeBit child_type_bit;
-                    if (bit == 0) { node_idx = child_base_idx; child_type_bit = left_type; }
-                    else { node_idx = child_base_idx + 2; child_type_bit = right_type; }
-                    if (child_type_bit == NTB_INTERNAL) { current_type = CT_INTERNAL; }
-                    else {
-                        ArenaOffset offset = get_offset_from_nodes(ftu, node_idx);
-                        const FTU* target_ftu_header = arena.get<const FTU>(offset);
-                        if (target_ftu_header && target_ftu_header->magic == FTU_MAGIC_NUMBER) { current_type = CT_JUMP; }
-                        else { current_type = CT_LEAF; }
-                    }
-                    break;
-                }
-                case CT_JUMP: {
-                    ArenaOffset offset = get_offset_from_nodes(ftu, node_idx);
-                    ftu = arena.get<FTU>(offset); if (!ftu) return "";
-                    current_type = ftu->root_node_type; node_idx = 0;
-                    break;
-                }
-                case CT_LEAF: {
-                    ArenaOffset offset = get_offset_from_nodes(ftu, node_idx);
-                    const DataPayload* payload = arena.get<DataPayload>(offset); if (!payload) return "";
-                    std::string_view stored_key(payload->get_data(), payload->key_len);
-                    if (key == stored_key) { return std::string(payload->get_data() + payload->key_len, payload->val_len); }
-                    return "";
-                }
-                case CT_UNUSED: default: return "";
+            ChildType type = ftu->node_type[current_node_idx];
+            if (type == CT_REDIRECT) {
+                const void* redirect_ptr = &ftu->children[current_node_idx];
+                current_node_idx = *static_cast<const uint32_t*>(redirect_ptr);
+                continue;
             }
+            if (type == CT_LEAF) {
+                ArenaOffset leaf_offset = ftu->leaf_offsets[current_node_idx];
+                const DataPayload* payload = arena.get<DataPayload>(leaf_offset);
+                if (!payload) return "";
+                std::string_view stored_key(payload->get_data(), payload->key_len);
+                if (key == stored_key) {
+                    return std::string(payload->get_data() + payload->key_len, payload->val_len);
+                }
+                return "";
+            }
+
+            int bit = get_bit_at(key, ftu->crit_bit[current_node_idx]);
+            current_node_idx = (bit == 0) ? ftu->children[current_node_idx].left : ftu->children[current_node_idx].right;
         }
     }
+
     bool insert(std::string_view key, std::string_view value) {
         FTU* ftu = arena.get<FTU>(root_ftu_offset);
-        if (ftu->root_node_type == CT_UNUSED) {
-            ArenaOffset data_offset = allocate_data_payload(key, value);
-            set_offset_in_nodes(ftu, 0, data_offset);
-            ftu->root_node_type = CT_LEAF; ftu->nodes_used = 2; return true;
+        if (ftu->root_node_idx == 0) {
+            uint16_t leaf_idx = ftu->nodes_used++;
+            ftu->node_type[leaf_idx] = CT_LEAF;
+            ftu->leaf_offsets[leaf_idx] = allocate_data_payload(key, value);
+            ftu->root_node_idx = leaf_idx;
+            return true;
         }
-        FTU* parent_ftu = nullptr; uint8_t parent_node_idx = FTU_NODE_CAPACITY; bool is_left_child = false;
-    restart_insertion:
-        ftu = arena.get<FTU>(root_ftu_offset);
-        ChildType current_type = ftu->root_node_type; uint8_t node_idx = 0;
-        parent_ftu = nullptr; parent_node_idx = FTU_NODE_CAPACITY; is_left_child = false;
-        while (true) {
-            if (current_type == CT_INTERNAL) {
-                parent_ftu = ftu; parent_node_idx = node_idx;
-                int bit = get_bit_at(key, get_test_bit_index(ftu, node_idx));
-                uint8_t child_base_idx = get_child_base_idx(ftu, node_idx);
-                NodeTypeBit left_type = get_left_type_bit(ftu, node_idx);
-                NodeTypeBit right_type = get_right_type_bit(ftu, node_idx);
-                NodeTypeBit child_type_bit;
-                if (bit == 0) { node_idx = child_base_idx; child_type_bit = left_type; is_left_child = true; }
-                else { node_idx = child_base_idx + 2; child_type_bit = right_type; is_left_child = false; }
-                if (child_type_bit == NTB_INTERNAL) { current_type = CT_INTERNAL; }
-                else {
-                    ArenaOffset offset = get_offset_from_nodes(ftu, node_idx);
-                    const FTU* target_ftu = arena.get<const FTU>(offset);
-                    if (target_ftu && target_ftu->magic == FTU_MAGIC_NUMBER) { current_type = CT_JUMP; }
-                    else { current_type = CT_LEAF; }
-                }
-                continue;
+
+        // 1. Find the leaf that is "closest" to the new key
+        uint16_t current_node_idx = ftu->root_node_idx;
+        while (ftu->node_type[current_node_idx] == CT_INTERNAL) {
+            int bit = get_bit_at(key, ftu->crit_bit[current_node_idx]);
+            if (bit == 0) {
+                current_node_idx = ftu->children[current_node_idx].left;
+            } else {
+                current_node_idx = ftu->children[current_node_idx].right;
             }
-            if (current_type == CT_JUMP) {
-                ArenaOffset offset = get_offset_from_nodes(ftu, node_idx);
-                ftu = arena.get<FTU>(offset); if (!ftu) return false;
-                current_type = ftu->root_node_type; node_idx = 0;
-                parent_ftu = nullptr; parent_node_idx = FTU_NODE_CAPACITY;
-                continue;
-            }
-            if (current_type == CT_LEAF) {
-                ArenaOffset leaf_offset = get_offset_from_nodes(ftu, node_idx);
-                const DataPayload* payload = arena.get<DataPayload>(leaf_offset); if (!payload) return false;
-                std::string_view existing_key(payload->get_data(), payload->key_len);
-                if (existing_key == key) return false;
-                int crit_bit = find_first_differing_bit(key, existing_key);
-                if (crit_bit == -1 || crit_bit / 8 >= 16) return false;
-                if (ftu->nodes_used + 4 > FTU_NODE_CAPACITY) {
-                    ArenaOffset new_ftu_offset = allocate_new_ftu();
-                    FTU* new_ftu = arena.get<FTU>(new_ftu_offset);
-                    set_offset_in_nodes(new_ftu, 0, leaf_offset);
-                    new_ftu->root_node_type = CT_LEAF; new_ftu->nodes_used = 2;
-                    set_offset_in_nodes(ftu, node_idx, new_ftu_offset);
-                    if (!parent_ftu) { ftu->root_node_type = CT_JUMP; }
-                    goto restart_insertion;
-                }
-                uint8_t internal_node_idx = node_idx; uint8_t child_base_idx = ftu->nodes_used;
-                ftu->nodes_used += 4;
-                ArenaOffset new_data_offset = allocate_data_payload(key, value);
-                int bit = get_bit_at(key, crit_bit);
-                uint8_t new_key_leaf_node_idx = (bit == 0) ? child_base_idx : child_base_idx + 2;
-                uint8_t old_key_leaf_node_idx = (bit == 0) ? child_base_idx + 2 : child_base_idx;
-                set_offset_in_nodes(ftu, new_key_leaf_node_idx, new_data_offset);
-                set_offset_in_nodes(ftu, old_key_leaf_node_idx, leaf_offset);
-                set_instruction_test(ftu, internal_node_idx, crit_bit, child_base_idx, NTB_OFFSET, NTB_OFFSET);
-                if (parent_ftu) {
-                    uint8_t p_bit = get_test_bit_index(parent_ftu, parent_node_idx); uint8_t p_child_base = get_child_base_idx(parent_ftu, parent_node_idx);
-                    NodeTypeBit p_left_type = get_left_type_bit(parent_ftu, parent_node_idx); NodeTypeBit p_right_type = get_right_type_bit(parent_ftu, parent_node_idx);
-                    if (is_left_child) { set_instruction_test(parent_ftu, parent_node_idx, p_bit, p_child_base, NTB_INTERNAL, p_right_type); }
-                    else { set_instruction_test(parent_ftu, parent_node_idx, p_bit, p_child_base, p_left_type, NTB_INTERNAL); }
-                } else { ftu->root_node_type = CT_INTERNAL; }
-                return true;
-            }
-            return false;
         }
+
+        // 2. Get the existing key and find the critical bit
+        ArenaOffset existing_leaf_offset = ftu->leaf_offsets[current_node_idx];
+        const DataPayload* payload = arena.get<DataPayload>(existing_leaf_offset);
+        std::string_view existing_key(payload->get_data(), payload->key_len);
+        if (key == existing_key) return false;
+
+        int crit_bit = find_first_differing_bit(key, existing_key);
+        if (crit_bit == -1) return false;
+
+        // 3. Find the correct parent to attach the new internal node to
+        uint16_t search_idx = ftu->root_node_idx;
+        uint16_t* parent_link = &ftu->root_node_idx;
+        uint16_t parent_of_link_idx = 0;
+        while (ftu->node_type[search_idx] == CT_INTERNAL && ftu->crit_bit[search_idx] < crit_bit) {
+            parent_of_link_idx = search_idx;
+            int bit = get_bit_at(key, ftu->crit_bit[search_idx]);
+            if (bit == 0) {
+                parent_link = &ftu->children[search_idx].left;
+                search_idx = ftu->children[search_idx].left;
+            } else {
+                parent_link = &ftu->children[search_idx].right;
+                search_idx = ftu->children[search_idx].right;
+            }
+        }
+
+        // 4. Check if the parent is too far away. If so, relocate it.
+        uint16_t new_internal_idx = ftu->nodes_used;
+        uint16_t new_leaf_idx = ftu->nodes_used + 1;
+
+        if (parent_of_link_idx != 0 && (new_internal_idx - parent_of_link_idx) > 32767) {
+            uint16_t relocated_parent_idx = ftu->nodes_used++;
+
+            // Copy parent's data
+            ftu->node_type[relocated_parent_idx] = ftu->node_type[parent_of_link_idx];
+            ftu->crit_bit[relocated_parent_idx] = ftu->crit_bit[parent_of_link_idx];
+            ftu->children[relocated_parent_idx] = ftu->children[parent_of_link_idx];
+
+            // Invalidate old parent and make it a redirect
+            ftu->node_type[parent_of_link_idx] = CT_REDIRECT;
+            void* redirect_ptr = &ftu->children[parent_of_link_idx];
+            *static_cast<uint32_t*>(redirect_ptr) = relocated_parent_idx;
+
+            // Update the link in the grandparent to point to the new location
+            *parent_link = relocated_parent_idx;
+            // The new internal node will be a child of the relocated parent. Update parent_link.
+            int bit = get_bit_at(key, ftu->crit_bit[relocated_parent_idx]);
+            if (bit == 0) {
+                 parent_link = &ftu->children[relocated_parent_idx].left;
+            } else {
+                 parent_link = &ftu->children[relocated_parent_idx].right;
+            }
+            // Recalculate new node indices as we used one for the relocated parent
+            new_internal_idx = ftu->nodes_used;
+            new_leaf_idx = ftu->nodes_used + 1;
+        }
+
+        if (new_leaf_idx >= FTU_NODE_CAPACITY_AOS) return false; // Tree is full
+
+        // 5. Create and link the new nodes
+        ftu->nodes_used += 2;
+
+        ftu->node_type[new_leaf_idx] = CT_LEAF;
+        ftu->leaf_offsets[new_leaf_idx] = allocate_data_payload(key, value);
+
+        ftu->node_type[new_internal_idx] = CT_INTERNAL;
+        ftu->crit_bit[new_internal_idx] = crit_bit;
+
+        int bit_for_new_key = get_bit_at(key, crit_bit);
+        if (bit_for_new_key == 0) {
+            ftu->children[new_internal_idx].left = new_leaf_idx;
+            ftu->children[new_internal_idx].right = search_idx;
+        } else {
+            ftu->children[new_internal_idx].left = search_idx;
+            ftu->children[new_internal_idx].right = new_leaf_idx;
+        }
+
+        *parent_link = new_internal_idx;
+        return true;
     }
 };
-} // namespace soa
+} // namespace aos
 
 // --- Implementation 3: Paged Arena ---
 // (This implementation was abandoned due to a persistent and unresolvable bug.)
 
-const size_t BENCH_ARENA_SIZE_MB = 256;
+const size_t BENCH_ARENA_SIZE_MB = 1024;
 const int BENCH_ITEM_COUNT = 1000000;
 template<typename TreeType>
 void run_fractal_tree_benchmark(const std::string& mmap_file_prefix, size_t arena_size_mb) {
@@ -419,7 +433,7 @@ void run_std_container_benchmark(const std::string& container_name) {
 
 int main() {
     try {
-        run_fractal_tree_benchmark<soa::FractalTree>("soa_tree", BENCH_ARENA_SIZE_MB);
+        run_fractal_tree_benchmark<aos::FractalTree>("aos_tree", BENCH_ARENA_SIZE_MB);
         // run_fractal_tree_benchmark<paged::FractalTree>("paged_tree", BENCH_ARENA_SIZE_MB); // Abandoned
         std::cout << "\n" << std::string(80, '=') << "\n" << std::endl;
         run_std_container_benchmark<std::unordered_map<std::string, std::string>>("std::unordered_map");
